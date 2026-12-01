@@ -38,11 +38,13 @@ Arr::Arr(const std::vector<int>& shape_)
 }
 
 void Arr::cpu_to_cuda() {
-    if (cuda_values) return;
-    
-    float* raw_ptr = nullptr;
-    checkCudaError(cudaMalloc(&raw_ptr, size * sizeof(float)));
-    cuda_values.reset(raw_ptr);
+    // Allocate on first use, and copy host values to the device on every call
+    // so that refilled host buffers (e.g. new mini-batches) reach the GPU.
+    if (!cuda_values) {
+        float* raw_ptr = nullptr;
+        checkCudaError(cudaMalloc(&raw_ptr, size * sizeof(float)));
+        cuda_values.reset(raw_ptr);
+    }
     
     checkCudaError(cudaMemcpy(cuda_values.get(), values.data(), 
                               size * sizeof(float), cudaMemcpyHostToDevice));
@@ -195,12 +197,6 @@ __global__ void update_weights_kernel(float* w, float* grad, float lr, int size)
         grad[i] = 0.0f;
     }
 }
-
-std::unique_ptr<Tensor> exp(Tensor* x);
-std::unique_ptr<Tensor> sub(Tensor* a, Tensor* b);
-std::unique_ptr<Tensor> div(Tensor* a, Tensor* b);
-std::unique_ptr<Tensor> reduce_max(Tensor* x, int dim, bool keepdim = false);
-std::unique_ptr<Tensor> reduce_sum(Tensor* x, int dim, bool keepdim = false);
 
 std::unique_ptr<Tensor> mul(Tensor* a, Tensor* b) {
     auto t = std::make_unique<Tensor>(a->data->shape);
@@ -429,13 +425,31 @@ void print_tensor(Tensor* t) {
     std::cout << "\n)\n";
 }
 
-Tensor* softmax(Tensor* x) {
-    auto max_val = reduce_max(x, -1, true); // keepdim=true
-    auto exp_x = exp(sub(x, max_val));
-    auto sum_exp = reduce_sum(exp_x, -1, true);
-    return div(exp_x, sum_exp);
+__global__ void softmax_kernel(float* out, const float* inp, int B, int C) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < B) {
+        float max_val = -INFINITY;
+        for (int c = 0; c < C; c++) max_val = fmaxf(max_val, inp[b * C + c]);
+        float sum = 0.0f;
+        for (int c = 0; c < C; c++) sum += expf(inp[b * C + c] - max_val);
+        for (int c = 0; c < C; c++) out[b * C + c] = expf(inp[b * C + c] - max_val) / sum;
+    }
 }
-    
+
+// Forward-only softmax over the last dimension of a [B, C] tensor.
+// Not recorded in the autograd graph. Caller owns the returned tensor.
+Tensor* softmax(Tensor* x) {
+    int B = x->data->shape[0];
+    int C = x->data->shape[1];
+    auto t = std::make_unique<Tensor>(x->data->shape);
+    t->data->cpu_to_cuda();
+    t->grad->cpu_to_cuda();
+    int numBlocks = (B + BLOCKSIZE - 1) / BLOCKSIZE;
+    softmax_kernel<<<numBlocks, BLOCKSIZE>>>(t->data->cuda_values.get(),
+                                             x->data->cuda_values.get(), B, C);
+    checkCudaError(cudaGetLastError());
+    return t.release();
+}
 
 __global__ void exp_kernel(float* out, float* inp, size_t n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -494,6 +508,7 @@ std::unique_ptr<Tensor> im2col(Tensor* im, int kernel_height, int kernel_width, 
         kernel_height * kernel_width * channels, 
         out_height * out_width
     });
+    col->data->cpu_to_cuda();
     
     int total = channels * kernel_height * kernel_width * out_height * out_width;
     int threads = 256;
@@ -511,6 +526,26 @@ std::unique_ptr<Tensor> im2col(Tensor* im, int kernel_height, int kernel_width, 
     checkCudaError(cudaDeviceSynchronize());
     
     return col;
+}
+
+__global__ void add_bias_kernel(float* output, const float* flat_output, const float* bias,
+                                int out_channels, int out_height, int out_width) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = out_channels * out_height * out_width;
+    if (idx < total) {
+        int c = idx / (out_height * out_width);
+        output[idx] = flat_output[idx] + bias[c];
+    }
+}
+
+__global__ void add_bias_3d_kernel(float* output, const float* bias,
+                                   int out_channels, int out_height, int out_width) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = out_channels * out_height * out_width;
+    if (idx < total) {
+        int c = idx / (out_height * out_width);
+        output[idx] += bias[c];
+    }
 }
 
 __global__ void col2im_kernel(const float* col, float* im,
@@ -544,6 +579,7 @@ __global__ void col2im_kernel(const float* col, float* im,
 std::unique_ptr<Tensor> col2im(Tensor* col, int num_filters, int kernel_height, int kernel_width,
                                 int im_height, int im_width) {
     auto im = std::make_unique<Tensor>(std::vector<int>{num_filters, im_height, im_width});
+    im->data->cpu_to_cuda();
     
     int total = num_filters * im_height * im_width;
     int threads = 256;
@@ -587,6 +623,7 @@ std::unique_ptr<Tensor> conv2d(Tensor* input, Tensor* kernel, Tensor* bias, int 
         out_channels,
         in_channels * kernel_height * kernel_width
     });
+    kernel_reshaped->data->cpu_to_cuda();
     
     // Copy kernel data with reshaping
     int kernel_flat_size = in_channels * kernel_height * kernel_width;
@@ -603,22 +640,13 @@ std::unique_ptr<Tensor> conv2d(Tensor* input, Tensor* kernel, Tensor* bias, int 
     
     // Reshape output to 3D
     auto output = std::make_unique<Tensor>(std::vector<int>{out_channels, out_height, out_width});
+    output->data->cpu_to_cuda();
     
     // Copy and add bias
     int total = out_channels * out_height * out_width;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
     
-    auto add_bias_kernel = [] __device__ (float* output, const float* flat_output, const float* bias,
-                                          int out_channels, int out_height, int out_width) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        int total = out_channels * out_height * out_width;
-        
-        if (idx < total) {
-            int c = idx / (out_height * out_width);
-            output[idx] = flat_output[idx] + bias[c];
-        }
-    };
     
     add_bias_kernel<<<blocks, threads>>>(
         output->data->cuda_values.get(),
@@ -686,6 +714,7 @@ std::unique_ptr<Tensor> conv_transpose(Tensor* input, Tensor* kernel, Tensor* bi
     int out_window_vol = out_channels * kernel_height * kernel_width;
     int out_num_windows = in_height * in_width;
     auto col = std::make_unique<Tensor>(std::vector<int>{out_window_vol, out_num_windows});
+    col->data->cpu_to_cuda();
     
     // Initialize col to zero
     checkCudaError(cudaMemset(col->data->cuda_values.get(), 0, 
@@ -713,16 +742,6 @@ std::unique_ptr<Tensor> conv_transpose(Tensor* input, Tensor* kernel, Tensor* bi
     total = out_channels * out_height * out_width;
     blocks = (total + threads - 1) / threads;
     
-    auto add_bias_3d_kernel = [] __device__ (float* output, const float* bias,
-                                             int out_channels, int out_height, int out_width) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        int total = out_channels * out_height * out_width;
-        
-        if (idx < total) {
-            int c = idx / (out_height * out_width);
-            output[idx] += bias[c];
-        }
-    };
     
     add_bias_3d_kernel<<<blocks, threads>>>(
         output->data->cuda_values.get(),

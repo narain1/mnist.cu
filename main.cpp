@@ -323,7 +323,7 @@ int main() {
 
         // Training parameters
         constexpr int B = 128;
-        constexpr float lr = 0.005f;
+        constexpr float lr = 0.2f;   // loss is a mean over B*10 entries, so the step needs to be large
         constexpr int num_iterations = 5000;
         
         // Create batch tensors
@@ -389,10 +389,10 @@ int main() {
         }
 
         timer.print_elapsed();
-        // std::cout << "Evaluating test accuracy...\n";
-        // float acc = evaluate_accuracy(x_test.get(), y_test.get(), w1.get(), w2.get());
-        // std::cout << "Test Accuracy: " << std::fixed << std::setprecision(4)
-        //           << acc * 100.0f << "%\n";
+        std::cout << "Evaluating test accuracy...\n";
+        float acc = evaluate_accuracy(x_test.get(), y_test.get(), w1.get(), w2.get());
+        std::cout << "Test Accuracy: " << std::fixed << std::setprecision(4)
+                  << acc * 100.0f << "%\n";
 
         checkCudaError(cudaDeviceReset());
         

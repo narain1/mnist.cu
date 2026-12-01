@@ -1,5 +1,6 @@
 *.out
 *.bin
 *.so
-
 /bin
+train
+*.csv
